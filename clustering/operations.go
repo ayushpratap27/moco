@@ -515,20 +515,31 @@ func (p *managerProcess) configurePrimary(ctx context.Context, ss *StatusSet) (r
 	pst := ss.MySQLStatus[ss.Primary]
 	op := ss.DBOps[ss.Primary]
 
-	// wait for all retrieved transactions to be executed if this used to be an intermediate replica
-	if pst.ReplicaStatus != nil && pst.ReplicaStatus.ReplicaIORunning == "Yes" {
-		redo = true
-		log.Info("stop replica IO thread", "instance", ss.Primary)
-		if err := op.StopReplicaIOThread(ctx); err != nil {
-			return false, err
+	// wait for all retrieved transactions to be executed if this used to be an intermediate replica.
+	// Once the primary is writable, the transition has finished and there is nothing to wait for.
+	if pst.ReplicaStatus != nil && (pst.ReplicaStatus.ReplicaIORunning == "Yes" || pst.ReplicaStatus.RetrievedGtidSet != "" || pst.GlobalVariables.ReadOnly) {
+		if pst.ReplicaStatus.ReplicaIORunning == "Yes" {
+			redo = true
+			log.Info("stop replica IO thread", "instance", ss.Primary)
+			if err := op.StopReplicaIOThread(ctx); err != nil {
+				return false, err
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if pst.ReplicaStatus != nil && pst.ReplicaStatus.RetrievedGtidSet != "" {
-		redo = true
-		log.Info("waiting for all retrieved transactions to be executed", "instance", ss.Primary, "gtid", pst.ReplicaStatus.RetrievedGtidSet)
-		if err := op.WaitForGTID(ctx, pst.ReplicaStatus.RetrievedGtidSet, 0); err != nil {
-			return false, err
+
+		// Read the replication status again after the I/O thread has stopped.
+		// Transactions received after the earlier status read are only in this fresh value.
+		// If they cannot be confirmed as executed, return an error so that the primary
+		// stays read-only and RESET REPLICA does not delete unapplied relay logs.
+		st, err := op.GetStatus(ctx)
+		if err != nil {
+			return false, fmt.Errorf("failed to get the replication status of instance %d: %w", ss.Primary, err)
+		}
+		if st.ReplicaStatus != nil && st.ReplicaStatus.RetrievedGtidSet != "" {
+			redo = true
+			log.Info("waiting for all retrieved transactions to be executed", "instance", ss.Primary, "gtid", st.ReplicaStatus.RetrievedGtidSet)
+			if err := op.WaitForGTID(ctx, st.ReplicaStatus.RetrievedGtidSet, 0); err != nil {
+				return false, err
+			}
 		}
 	}
 
