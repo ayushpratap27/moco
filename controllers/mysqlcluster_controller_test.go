@@ -41,6 +41,39 @@ const (
 	testExporterImage       = "mysqld_exporter:111"
 )
 
+// markStatefulSetRolledOut sets the status of a cluster's StatefulSet as if
+// every replica runs the latest revision. envtest has no StatefulSet controller.
+func markStatefulSetRolledOut(ctx context.Context, clusterName string) error {
+	sts := &appsv1.StatefulSet{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "test", Name: "moco-" + clusterName}, sts); err != nil {
+		return err
+	}
+	sts.Status.ObservedGeneration = sts.Generation
+	sts.Status.Replicas = *sts.Spec.Replicas
+	sts.Status.UpdatedReplicas = *sts.Spec.Replicas
+	// A new revision value on each call changes the status, so the controller
+	// reconciles again, as it does when a real StatefulSet replaces a Pod.
+	rev := fmt.Sprintf("rev-%d", time.Now().UnixNano())
+	sts.Status.CurrentRevision = rev
+	sts.Status.UpdateRevision = rev
+	return k8sClient.Status().Update(ctx, sts)
+}
+
+// listSlowLogConfigMaps returns the slow log ConfigMaps generated for a cluster.
+func listSlowLogConfigMaps(ctx context.Context, clusterName string) ([]corev1.ConfigMap, error) {
+	cms := &corev1.ConfigMapList{}
+	if err := k8sClient.List(ctx, cms, client.InNamespace("test")); err != nil {
+		return nil, err
+	}
+	var result []corev1.ConfigMap
+	for _, cm := range cms.Items {
+		if strings.HasPrefix(cm.Name, "moco-slow-log-agent-config-"+clusterName+".") {
+			result = append(result, cm)
+		}
+	}
+	return result, nil
+}
+
 func testNewMySQLCluster(ns string) *mocov1beta2.MySQLCluster {
 	cluster := &mocov1beta2.MySQLCluster{}
 	cluster.Namespace = ns
@@ -489,7 +522,17 @@ var _ = Describe("MySQLCluster reconciler", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
+		By("keeping the config map until the StatefulSet rollout completes")
+		Consistently(func() (int, error) {
+			slowCMs, err := getslowCMs()
+			return len(slowCMs), err
+		}, 3*time.Second).ShouldNot(BeZero())
+
+		By("deleting the config map after the rollout")
 		Eventually(func() (int, error) {
+			if err := markStatefulSetRolledOut(ctx, "test"); err != nil {
+				return 0, err
+			}
 			var err error
 			slowCMs, err = getslowCMs()
 			if err != nil {
@@ -531,6 +574,111 @@ dummyKey: dummyValue
 			}
 			return found, nil
 		}).Should(BeTrue())
+	})
+
+	It("should not delete config maps of another cluster whose name shares the prefix", func() {
+		Expect(k8sClient.Create(ctx, testNewMySQLCluster("test"))).To(Succeed())
+		other := testNewMySQLCluster("test")
+		other.Name = "test-bar"
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			for _, name := range []string{"test", "test-bar"} {
+				cms, err := listSlowLogConfigMaps(ctx, name)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cms).To(HaveLen(1), name)
+			}
+		}).Should(Succeed())
+
+		// A deleted ConfigMap is recreated by the other cluster's reconciler under the
+		// same name, so check that the original object (same UID) is never deleted.
+		otherCMs, err := listSlowLogConfigMaps(ctx, "test-bar")
+		Expect(err).NotTo(HaveOccurred())
+		otherUID := otherCMs[0].UID
+
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			cluster := &mocov1beta2.MySQLCluster{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "test", Name: "test"}, cluster); err != nil {
+				return err
+			}
+			cluster.Spec.DisableSlowQueryLogContainer = true
+			return k8sClient.Update(ctx, cluster)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(markStatefulSetRolledOut(ctx, "test")).To(Succeed())
+			cms, err := listSlowLogConfigMaps(ctx, "test")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cms).To(BeEmpty())
+		}).Should(Succeed())
+
+		Consistently(func(g Gomega) {
+			cms, err := listSlowLogConfigMaps(ctx, "test-bar")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cms).To(HaveLen(1))
+			g.Expect(cms[0].UID).To(Equal(otherUID), "the config map of test-bar was deleted and recreated")
+		}, 3*time.Second).Should(Succeed())
+	})
+
+	It("should keep config maps that existing pods still use", func() {
+		Expect(k8sClient.Create(ctx, testNewMySQLCluster("test"))).To(Succeed())
+
+		var slowCMName string
+		Eventually(func(g Gomega) {
+			cms, err := listSlowLogConfigMaps(ctx, "test")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cms).To(HaveLen(1))
+			slowCMName = cms[0].Name
+		}).Should(Succeed())
+
+		sts := &appsv1.StatefulSet{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKey{Namespace: "test", Name: "moco-test"}, sts)
+		}).Should(Succeed())
+
+		By("creating a pod that still mounts the slow log config map")
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "moco-test-0", Labels: sts.Spec.Selector.MatchLabels},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "dummy", Image: "dummy"}},
+				Volumes: []corev1.Volume{{
+					Name: "slow-log-config",
+					VolumeSource: corev1.VolumeSource{
+						ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: slowCMName}},
+					},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))
+		})
+
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			cluster := &mocov1beta2.MySQLCluster{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "test", Name: "test"}, cluster); err != nil {
+				return err
+			}
+			cluster.Spec.DisableSlowQueryLogContainer = true
+			return k8sClient.Update(ctx, cluster)
+		})).To(Succeed())
+
+		By("keeping the config map after the rollout while the pod uses it")
+		Consistently(func(g Gomega) {
+			g.Expect(markStatefulSetRolledOut(ctx, "test")).To(Succeed())
+			cms, err := listSlowLogConfigMaps(ctx, "test")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cms).To(HaveLen(1))
+		}, 3*time.Second).Should(Succeed())
+
+		By("deleting the config map after the pod is gone")
+		Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(markStatefulSetRolledOut(ctx, "test")).To(Succeed())
+			cms, err := listSlowLogConfigMaps(ctx, "test")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cms).To(BeEmpty())
+		}).Should(Succeed())
 	})
 
 	It("should create config maps for my.cnf", func() {
@@ -601,6 +749,9 @@ dummyKey: dummyValue
 		Expect(err).NotTo(HaveOccurred())
 
 		Eventually(func() error {
+			if err := markStatefulSetRolledOut(ctx, "test"); err != nil {
+				return err
+			}
 			cms := &corev1.ConfigMapList{}
 			if err := k8sClient.List(ctx, cms, client.InNamespace("test")); err != nil {
 				return err
@@ -646,6 +797,9 @@ dummyKey: dummyValue
 		Expect(err).NotTo(HaveOccurred())
 
 		Eventually(func() error {
+			if err := markStatefulSetRolledOut(ctx, "test"); err != nil {
+				return err
+			}
 			cms := &corev1.ConfigMapList{}
 			if err := k8sClient.List(ctx, cms, client.InNamespace("test")); err != nil {
 				return err

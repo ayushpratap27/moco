@@ -291,6 +291,11 @@ func (r *MySQLClusterReconciler) reconcileV1(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
+	if err = r.cleanupV1ConfigMaps(ctx, cluster, mycnf, slowlogConf); err != nil {
+		log.Error(err, "failed to clean up old config maps")
+		return ctrl.Result{}, err
+	}
+
 	if err = r.reconcileV1PDB(ctx, cluster); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -491,10 +496,6 @@ func (r *MySQLClusterReconciler) reconcileV1MyCnf(ctx context.Context, cluster *
 
 	log.Info("reconciled my.cnf ConfigMap", "configMapName", cmName)
 
-	if err := r.cleanupOldConfigMaps(ctx, cluster, prefix, cmName); err != nil {
-		return nil, err
-	}
-
 	return cm, nil
 }
 
@@ -559,57 +560,127 @@ func (r *MySQLClusterReconciler) reconcileV1FluentBitConfigMap(ctx context.Conte
 			return nil, fmt.Errorf("failed to reconcile configmap %s/%s for slow logs: %w", cluster.Namespace, cmName, err)
 		}
 
-		if err := r.cleanupOldConfigMaps(ctx, cluster, prefix, cmName); err != nil {
-			return nil, err
-		}
-
 		log.Info("reconciled ConfigMap for slow logs", "configMapName", cmName)
 		return cm, nil
-	} else {
-		cms := &corev1.ConfigMapList{}
-		if err := r.List(ctx, cms, client.InNamespace(cluster.Namespace)); err != nil {
-			return nil, err
-		}
-		for _, old := range cms.Items {
-			if strings.HasPrefix(old.Name, prefix) {
-				if err := r.Delete(ctx, &old); err != nil && !apierrors.IsNotFound(err) {
-					return nil, fmt.Errorf("failed to delete old configmap %s/%s: %w", old.Namespace, old.Name, err)
-				}
-				log.Info("deleted old configmap", "configMapName", old.Name)
-			}
-		}
-		return nil, nil
 	}
+
+	// Old ConfigMaps for slow logs are removed by cleanupV1ConfigMaps after the rollout.
+	return nil, nil
 }
 
-func (r *MySQLClusterReconciler) cleanupOldConfigMaps(ctx context.Context, cluster *mocov1beta2.MySQLCluster, namePrefix, currentName string) error {
+// cleanupV1ConfigMaps removes old generated ConfigMaps for my.cnf and slow logs.
+//
+// It only considers ConfigMaps controlled by the cluster, so clusters whose names
+// share a prefix (e.g. "foo" and "foo-bar") never delete each other's ConfigMaps.
+// It waits until the StatefulSet rollout completes, and it keeps ConfigMaps that
+// are still referenced by the StatefulSet template or by existing Pods.
+// The history limit applies to each type and counts the current version.
+func (r *MySQLClusterReconciler) cleanupV1ConfigMaps(ctx context.Context, cluster *mocov1beta2.MySQLCluster, mycnf, slowlogConf *corev1ac.ConfigMapApplyConfiguration) error {
 	log := crlog.FromContext(ctx)
+
+	var sts appsv1.StatefulSet
+	if err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.PrefixedName()}, &sts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get StatefulSet %s/%s: %w", cluster.Namespace, cluster.PrefixedName(), err)
+	}
+	if !isStatefulSetRolloutComplete(&sts) {
+		return nil
+	}
+
+	referenced := configMapNamesInPodSpec(&sts.Spec.Template.Spec)
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels(sts.Spec.Selector.MatchLabels)); err != nil {
+		return fmt.Errorf("failed to list Pods of %s/%s: %w", cluster.Namespace, cluster.PrefixedName(), err)
+	}
+	for i := range pods.Items {
+		for name := range configMapNamesInPodSpec(&pods.Items[i].Spec) {
+			referenced[name] = struct{}{}
+		}
+	}
 
 	cms := &corev1.ConfigMapList{}
 	if err := r.List(ctx, cms, client.InNamespace(cluster.Namespace)); err != nil {
 		return err
 	}
-
-	// Sort ConfigMaps by creation timestamp in descending order
-	sort.Slice(cms.Items, func(i, j int) bool {
-		return cms.Items[i].CreationTimestamp.After(cms.Items[j].CreationTimestamp.Time)
-	})
-
-	oldConfigCount := 0
-	for _, old := range cms.Items {
-		if !strings.HasPrefix(old.Name, namePrefix) || old.Name == currentName {
-			continue
+	var owned []*corev1.ConfigMap
+	for i := range cms.Items {
+		if metav1.IsControlledBy(&cms.Items[i], cluster) {
+			owned = append(owned, &cms.Items[i])
 		}
-		oldConfigCount++
-		log.Info("found old configmap", "configMapName", old.Name, "count", oldConfigCount, "created", old.CreationTimestamp.Time)
-		if oldConfigCount > r.MySQLConfigMapHistoryLimit-1 {
-			if err := r.Delete(ctx, &old); err != nil {
-				return fmt.Errorf("failed to delete old configmap %s/%s: %w", old.Namespace, old.Name, err)
+	}
+
+	types := []struct {
+		prefix  string
+		current *corev1ac.ConfigMapApplyConfiguration
+	}{
+		{prefix: cluster.PrefixedName() + ".", current: mycnf},
+		{prefix: cluster.SlowQueryLogAgentConfigMapName() + ".", current: slowlogConf},
+	}
+	for _, t := range types {
+		var currentName string
+		if t.current != nil && t.current.Name != nil {
+			currentName = *t.current.Name
+		}
+
+		var candidates []*corev1.ConfigMap
+		for _, cm := range owned {
+			if strings.HasPrefix(cm.Name, t.prefix) && cm.Name != currentName {
+				candidates = append(candidates, cm)
 			}
-			log.Info("deleted old configmap", "configMapName", old.Name)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].CreationTimestamp.After(candidates[j].CreationTimestamp.Time)
+		})
+
+		// When this type is disabled (no current ConfigMap), keep no history.
+		keep := 0
+		if currentName != "" {
+			keep = r.MySQLConfigMapHistoryLimit - 1
+		}
+		for i, cm := range candidates {
+			if i < keep {
+				continue
+			}
+			if _, ok := referenced[cm.Name]; ok {
+				continue
+			}
+			if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("failed to delete old configmap %s/%s: %w", cm.Namespace, cm.Name, err)
+			}
+			log.Info("deleted old configmap", "configMapName", cm.Name)
 		}
 	}
 	return nil
+}
+
+// isStatefulSetRolloutComplete returns true when every replica runs the latest revision.
+func isStatefulSetRolloutComplete(sts *appsv1.StatefulSet) bool {
+	if sts.Spec.Replicas == nil {
+		return false
+	}
+	return sts.Status.ObservedGeneration == sts.Generation &&
+		sts.Status.UpdatedReplicas == *sts.Spec.Replicas &&
+		sts.Status.CurrentRevision == sts.Status.UpdateRevision
+}
+
+// configMapNamesInPodSpec returns the names of ConfigMaps used as volumes in a Pod spec.
+func configMapNamesInPodSpec(spec *corev1.PodSpec) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, v := range spec.Volumes {
+		if v.ConfigMap != nil {
+			names[v.ConfigMap.Name] = struct{}{}
+		}
+		if v.Projected != nil {
+			for _, src := range v.Projected.Sources {
+				if src.ConfigMap != nil {
+					names[src.ConfigMap.Name] = struct{}{}
+				}
+			}
+		}
+	}
+	return names
 }
 
 func (r *MySQLClusterReconciler) reconcileV1ServiceAccount(ctx context.Context, cluster *mocov1beta2.MySQLCluster) error {
