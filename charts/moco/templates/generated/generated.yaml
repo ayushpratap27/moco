@@ -127,16 +127,6 @@ rules:
   - apiGroups:
       - ""
     resources:
-      - configmaps/status
-      - pods/status
-      - secrets/status
-      - serviceaccounts/status
-      - services/status
-    verbs:
-      - get
-  - apiGroups:
-      - ""
-    resources:
       - events
     verbs:
       - create
@@ -153,6 +143,13 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - pods/status
+      - services/status
+    verbs:
+      - get
   - apiGroups:
       - apps
     resources:

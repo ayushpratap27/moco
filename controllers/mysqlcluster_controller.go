@@ -145,13 +145,10 @@ type MySQLClusterReconciler struct {
 //+kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=statefulsets/status,verbs=get
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups="",resources=secrets/status,verbs=get
 //+kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=services/status,verbs=get
 //+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups="",resources=serviceaccounts/status,verbs=get
 //+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups="",resources=configmaps/status,verbs=get
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;update;patch
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups="storage.k8s.io",resources=storageclasses,verbs=get;list;watch
@@ -1358,8 +1355,13 @@ func (r *MySQLClusterReconciler) reconcileV1BackupJobRole(ctx context.Context, c
 		WithRules(
 			rbacv1ac.PolicyRule().
 				WithAPIGroups(mocov1beta2.GroupVersion.Group).
-				WithResources("mysqlclusters", "mysqlclusters/status").
-				WithVerbs("get", "update").
+				WithResources("mysqlclusters").
+				WithVerbs("get").
+				WithResourceNames(cluster.Name),
+			rbacv1ac.PolicyRule().
+				WithAPIGroups(mocov1beta2.GroupVersion.Group).
+				WithResources("mysqlclusters/status").
+				WithVerbs("update").
 				WithResourceNames(cluster.Name),
 			rbacv1ac.PolicyRule().
 				WithAPIGroups("").
@@ -1634,8 +1636,13 @@ func (r *MySQLClusterReconciler) reconcileV1RestoreJobRole(ctx context.Context, 
 		WithRules(
 			rbacv1ac.PolicyRule().
 				WithAPIGroups(mocov1beta2.GroupVersion.Group).
-				WithResources("mysqlclusters", "mysqlclusters/status").
-				WithVerbs("get", "update").
+				WithResources("mysqlclusters").
+				WithVerbs("get").
+				WithResourceNames(cluster.Name),
+			rbacv1ac.PolicyRule().
+				WithAPIGroups(mocov1beta2.GroupVersion.Group).
+				WithResources("mysqlclusters/status").
+				WithVerbs("update").
 				WithResourceNames(cluster.Name),
 			rbacv1ac.PolicyRule().
 				WithAPIGroups("").

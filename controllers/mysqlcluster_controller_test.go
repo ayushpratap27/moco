@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +41,33 @@ const (
 	testFluentBitImageV2    = "fluent-hoge:135"
 	testExporterImage       = "mysqld_exporter:111"
 )
+
+// expectJobRoleMySQLClusterRules checks that a backup or restore Job Role
+// can only get the named MySQLCluster and update its status.
+func expectJobRoleMySQLClusterRules(role *rbacv1.Role, clusterName string) {
+	GinkgoHelper()
+
+	var mocoRules []rbacv1.PolicyRule
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.APIGroups, mocov1beta2.GroupVersion.Group) {
+			mocoRules = append(mocoRules, rule)
+		}
+	}
+	Expect(mocoRules).To(ConsistOf(
+		rbacv1.PolicyRule{
+			APIGroups:     []string{mocov1beta2.GroupVersion.Group},
+			Resources:     []string{"mysqlclusters"},
+			Verbs:         []string{"get"},
+			ResourceNames: []string{clusterName},
+		},
+		rbacv1.PolicyRule{
+			APIGroups:     []string{mocov1beta2.GroupVersion.Group},
+			Resources:     []string{"mysqlclusters/status"},
+			Verbs:         []string{"update"},
+			ResourceNames: []string{clusterName},
+		},
+	))
+}
 
 func testNewMySQLCluster(ns string) *mocov1beta2.MySQLCluster {
 	cluster := &mocov1beta2.MySQLCluster{}
@@ -1537,6 +1565,7 @@ dummyKey: dummyValue
 		Expect(role.Labels).NotTo(BeEmpty())
 		Expect(role.OwnerReferences).NotTo(BeEmpty())
 		Expect(role.Rules).NotTo(BeEmpty())
+		expectJobRoleMySQLClusterRules(role, cluster.Name)
 		Expect(roleBinding.Labels).NotTo(BeEmpty())
 		Expect(roleBinding.OwnerReferences).NotTo(BeEmpty())
 		Expect(roleBinding.RoleRef.Name).To(Equal(role.Name))
@@ -1912,6 +1941,7 @@ dummyKey: dummyValue
 		Expect(role.Labels).NotTo(BeEmpty())
 		Expect(role.OwnerReferences).NotTo(BeEmpty())
 		Expect(role.Rules).NotTo(BeEmpty())
+		expectJobRoleMySQLClusterRules(role, cluster.Name)
 		Expect(roleBinding.Labels).NotTo(BeEmpty())
 		Expect(roleBinding.OwnerReferences).NotTo(BeEmpty())
 		Expect(roleBinding.RoleRef.Name).To(Equal(role.Name))
